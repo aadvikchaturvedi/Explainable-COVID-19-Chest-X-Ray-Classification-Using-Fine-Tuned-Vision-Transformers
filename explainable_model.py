@@ -1,435 +1,241 @@
 """
-explainability.py
-=================
-Compares two XAI methods side-by-side for the DeiT-base COVID-19 classifier:
-  • Attention Rollout  — ViT-native, traces attention across all layers
-  • GradCAM            — gradient-based heatmap on the last transformer block
+explainable_model.py
+====================
+Faithfulness evaluation of three saliency methods for the fine-tuned DeiT-base
+COVID-19 classifier:
 
-Output: explainability_comparison.png
-         One row per sample image  →  Original | Attention Rollout | GradCAM
+  - Attention rollout (Abnar & Zuidema, 2020), ViT-native
+  - GradCAM on the last transformer block
+  - Input gradient (vanilla saliency)
+
+plus a random pixel order as the baseline each method should beat.
+
+For a seeded random sample of test images it reports entropy, deletion AUC,
+insertion AUC and AOPC per method, and draws example overlays and the average
+deletion/insertion curves.
+
+Requires the fine-tuned checkpoint (deit_best.pth, produced by train.py). The
+script refuses to run without it: an ImageNet backbone with a random 3-class
+head gives meaningless explanations.
+
+    python explainable_model.py                    # 100 random test images
+    python explainable_model.py --num-images 435   # the whole test split
 """
 
-import os, random, csv, json
+import argparse
+import csv
+import json
+import os
+import random
+import sys
 from datetime import datetime
-from typing import cast
+
 import numpy as np
 import torch
 import torch.nn as nn
-import timm
-import cv2
-import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
-from torchvision import datasets, transforms
-from torch.utils.data import DataLoader
-from PIL import Image
-from pytorch_grad_cam import GradCAM
-from pytorch_grad_cam.utils.image import show_cam_on_image
-from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
-from xai_evaluation import calculate_entropy, deletion_insertion_aopc
 
-# ── Config ────────────────────────────────────────────────────────────────────
-DATA_ROOT   = "COVID_19_dataset"
-CKPT_PATH   = "deit_best.pth"
+from xai_evaluation import (
+    attention_rollout,
+    calculate_entropy,
+    deletion_insertion_aopc,
+    input_gradient,
+    random_order,
+)
+
+DATA_ROOT = "COVID_19_dataset"
+CKPT_PATH = "deit_best.pth"
 NUM_CLASSES = 3
-IMG_SIZE    = 224
+IMG_SIZE = 224
 CLASS_NAMES = ["COVID", "Normal", "Viral Pneumonia"]
-SAMPLES_PER_CLASS = 2          # how many images to show per class
-SEED        = 42
-random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)
+METHODS = ["attention_rollout", "gradcam", "input_gradient", "random"]
+METRICS = ["entropy", "deletion_auc", "insertion_auc", "aopc"]
 
-# ── Device ────────────────────────────────────────────────────────────────────
-if torch.backends.mps.is_available():
-    DEVICE = torch.device("mps")
-elif torch.cuda.is_available():
-    DEVICE = torch.device("cuda")
-else:
-    DEVICE = torch.device("cpu")
-print(f"Using device: {DEVICE}")
 
-# ── Transforms ────────────────────────────────────────────────────────────────
-tensor_tf = transforms.Compose([
-    transforms.Resize((IMG_SIZE, IMG_SIZE)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                         std=[0.229, 0.224, 0.225]),
-])
+def parse_args():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--checkpoint", default=CKPT_PATH)
+    ap.add_argument("--data-root", default=DATA_ROOT)
+    ap.add_argument("--num-images", type=int, default=100,
+                    help="seeded random sample of the test split (default 100)")
+    ap.add_argument("--steps", type=int, default=20, help="deletion/insertion steps")
+    ap.add_argument("--examples", type=int, default=6, help="rows in the overlay figure")
+    ap.add_argument("--seed", type=int, default=42)
+    return ap.parse_args()
 
-# ── Load model ────────────────────────────────────────────────────────────────
-model = timm.create_model("deit_base_patch16_224", pretrained=True, num_classes=NUM_CLASSES)
-if os.path.exists(CKPT_PATH):
-    model.load_state_dict(torch.load(CKPT_PATH, map_location=DEVICE))
-    print(f"Model loaded from {CKPT_PATH}.")
-else:
-    print(f"Warning: {CKPT_PATH} not found. Using default pretrained weights for verification.")
 
-model = model.to(DEVICE)
-model.eval()
+def pick_device():
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
 
-# (Selection logic moved below predict helper)
 
-# ── Helper: load raw RGB image (for overlay) ──────────────────────────────────
-def load_rgb(path):
-    img = Image.open(path).convert("RGB").resize((IMG_SIZE, IMG_SIZE))
-    return np.array(img, dtype=np.float32) / 255.0   # [0,1] float for overlays
+def load_model(path, device):
+    import timm
 
-# ── 1. ATTENTION ROLLOUT ──────────────────────────────────────────────────────
-def get_attention_rollout(model, tensor):
-    """
-    Attention-based heatmap for ViT models.
-    For timm models, we use a simplified approach: compute gradient-based attention.
-    Returns a (224,224) heatmap.
-    """
-    # Use gradient of class logit w.r.t. input as attention proxy
-    tensor_input = tensor.unsqueeze(0).to(DEVICE).requires_grad_(True)
-    
-    with torch.enable_grad():
-        logits = model(tensor_input)
-        class_idx = logits.argmax(dim=1).item()
-        class_score = logits[0, class_idx]
-        class_score.backward()
-    
-    # Get gradient w.r.t. input
-    grads = tensor_input.grad.data.abs()  # (1, 3, 224, 224)
-    grads = grads.squeeze(0)  # (3, 224, 224)
-    
-    # Average across channels and normalize
-    attention_map = grads.mean(0).cpu().numpy()
-    attention_map = (attention_map - attention_map.min()) / (attention_map.max() - attention_map.min() + 1e-8)
-    
-    return attention_map
+    if not os.path.exists(path):
+        sys.exit(f"Checkpoint {path!r} not found. Train with train.py first: "
+                 "explanations of an untrained classification head are meaningless.")
+    model = timm.create_model("deit_base_patch16_224", pretrained=False, num_classes=NUM_CLASSES)
+    model.load_state_dict(torch.load(path, map_location=device))
+    return model.to(device).eval()
 
-# ── 2. GradCAM ────────────────────────────────────────────────────────────────
-# Target layer: last transformer block's LayerNorm (feeds into head)
-# For timm DeiT, reshape_transform is required to handle patch tokens
+
 def reshape_transform(tensor, height=14, width=14):
-    # tensor: (batch, seq_len, embed_dim)  seq_len = 1(CLS) + 196(patches)
-    result = tensor[:, 1:, :]               # drop CLS token → (B, 196, dim)
-    result = result.reshape(result.size(0), height, width, result.size(2))
-    result = result.permute(0, 3, 1, 2)     # → (B, dim, 14, 14)
-    return result
+    # (B, 1 + 196, dim) -> (B, dim, 14, 14), dropping the CLS token
+    result = tensor[:, 1:, :].reshape(tensor.size(0), height, width, tensor.size(2))
+    return result.permute(0, 3, 1, 2)
 
-# target_layer: last block's first LayerNorm
-# Cast to Module to access norm1 attribute
-target_layer = [cast(nn.Module, model.blocks[-1]).norm1]
 
-# ── Prediction helper ─────────────────────────────────────────────────────────
-def predict(tensor):
-    with torch.no_grad():
-        logits = model(tensor.unsqueeze(0).to(DEVICE))
-        prob   = torch.softmax(logits, dim=1)
-        pred_idx = int(prob.argmax(1).item())
-        conf   = prob[0, pred_idx].item()
-    return pred_idx, conf
+def summarise(results):
+    summary = {}
+    for m in METHODS:
+        summary[m] = {}
+        for k in METRICS:
+            vals = [r[f"{m}_{k}"] for r in results if r.get(f"{m}_{k}") is not None]
+            if vals:
+                summary[m][k] = {"mean": round(float(np.mean(vals)), 4),
+                                 "std": round(float(np.std(vals)), 4)}
+    return summary
 
-# ── Pick sample images (balanced Correct vs Incorrect) ────────────────────────
-test_dataset = datasets.ImageFolder(os.path.join(DATA_ROOT, "test"), tensor_tf)
 
-print("Finding correct and incorrect predictions for selection...")
-correct_indices = []
-incorrect_indices = []
+def main():
+    args = parse_args()
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
 
-# Scan a subset of the test set to find examples
-# We scan up to 100 images to find enough incorrect ones
-scan_limit = min(100, len(test_dataset))
-pool_indices = random.sample(range(len(test_dataset)), scan_limit)
+    from pytorch_grad_cam import GradCAM
+    from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
+    from torchvision import datasets, transforms
 
-for idx in pool_indices:
-    tensor, true_label = test_dataset[idx]
-    pred, _ = predict(tensor)
-    if pred == true_label:
-        correct_indices.append(idx)
-    else:
-        incorrect_indices.append(idx)
+    device = pick_device()
+    model = load_model(args.checkpoint, device)
+    print(f"Model loaded from {args.checkpoint} on {device}")
 
-# Select a mix: up to 3 correct and up to 3 incorrect
-n_correct_target = 3
-n_incorrect_target = 3
+    tf = transforms.Compose([
+        transforms.Resize((IMG_SIZE, IMG_SIZE)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+    test_dataset = datasets.ImageFolder(os.path.join(args.data_root, "test"), tf)
+    n = min(args.num_images, len(test_dataset))
+    selected = sorted(random.sample(range(len(test_dataset)), n))
+    print(f"Evaluating {n} of {len(test_dataset)} test images (seed {args.seed})")
 
-selected_correct = random.sample(correct_indices, min(n_correct_target, len(correct_indices)))
-selected_incorrect = random.sample(incorrect_indices, min(n_incorrect_target, len(incorrect_indices)))
+    cam = GradCAM(model=model, target_layers=[model.blocks[-1].norm1],
+                  reshape_transform=reshape_transform)
 
-selected = selected_correct + selected_incorrect
-random.shuffle(selected)
+    results, curves, examples = [], {m: {"del": [], "ins": []} for m in METHODS}, []
+    for count, idx in enumerate(selected, 1):
+        path, true_label = test_dataset.samples[idx]
+        image = test_dataset[idx][0].to(device)
+        with torch.no_grad():
+            probs = torch.softmax(model(image.unsqueeze(0)), 1)[0]
+        pred = int(probs.argmax())
 
-print(f"Selected {len(selected)} images: {len(selected_correct)} correct, {len(selected_incorrect)} incorrect.")
+        maps = {
+            "attention_rollout": attention_rollout(model, image),
+            "gradcam": cam(input_tensor=image.unsqueeze(0), targets=[ClassifierOutputTarget(pred)])[0],
+            "input_gradient": input_gradient(model, image, pred),
+        }
+        row = {
+            "image": os.path.basename(path),
+            "true_class": CLASS_NAMES[true_label],
+            "predicted_class": CLASS_NAMES[pred],
+            "confidence": round(float(probs[pred]), 4),
+            "correct": pred == true_label,
+        }
+        for name, heat in list(maps.items()) + [("random", None)]:
+            order = random_order(IMG_SIZE * IMG_SIZE, seed=args.seed + idx) if name == "random" else None
+            m = deletion_insertion_aopc(model, image, heat, device, target_class=pred,
+                                        steps=args.steps, order=order)
+            row[f"{name}_entropy"] = round(calculate_entropy(heat), 4) if heat is not None else None
+            row[f"{name}_deletion_auc"] = round(m["deletion_auc"], 4)
+            row[f"{name}_insertion_auc"] = round(m["insertion_auc"], 4)
+            row[f"{name}_aopc"] = round(m["aopc"], 4)
+            curves[name]["del"].append(m["deletion_curve"])
+            curves[name]["ins"].append(m["insertion_curve"])
+        results.append(row)
+        if len(examples) < args.examples:
+            examples.append((path, row, maps))
+        print(f"  [{count}/{n}] {row['image']}: {row['predicted_class']} ({row['confidence']:.2f})", flush=True)
 
-# ── Build figure ──────────────────────────────────────────────────────────────
-n_cols = 3   # Original | Attention Rollout | GradCAM
-n_rows = len(selected)
-fig, axes = plt.subplots(n_rows, n_cols, figsize=(13, 4.5 * n_rows))
-if n_rows == 1:
-    axes = np.array([axes])  # ensure axes is 2D
-elif n_rows == 0:
-    print("Error: No images selected.")
-    exit()
+    summary = summarise(results)
+    accuracy = sum(r["correct"] for r in results) / len(results)
+    out = {
+        "model": "deit_base_patch16_224",
+        "checkpoint": args.checkpoint,
+        "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "num_images": len(results),
+        "seed": args.seed,
+        "steps": args.steps,
+        "accuracy_on_sample": round(accuracy, 4),
+        "notes": "AUCs by trapezoid rule over the fraction of pixels changed; removed pixels set to "
+                 "0 in normalised space (dataset mean colour). Lower deletion AUC, higher insertion AUC "
+                 "and higher AOPC than 'random' indicate a faithful map.",
+        "method_summary": summary,
+        "per_image_results": results,
+    }
+    with open("explainability_results.json", "w") as f:
+        json.dump(out, f, indent=2)
+    with open("explainability_results.csv", "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(results[0].keys()))
+        writer.writeheader()
+        writer.writerows(results)
+    with open("explainability_results.txt", "w") as f:
+        f.write(f"Explainability faithfulness, DeiT-base, {len(results)} test images "
+                f"(seed {args.seed}, {args.steps} steps); accuracy on sample {accuracy:.4f}\n\n")
+        f.write(f"{'Method':<20}" + "".join(f"{k:>18}" for k in METRICS) + "\n")
+        for name, s in summary.items():
+            f.write(f"{name:<20}" + "".join(
+                f"{s[k]['mean']:>11.4f} ±{s[k]['std']:.3f}" if k in s else f"{'n/a':>18}" for k in METRICS) + "\n")
+    print(open("explainability_results.txt").read())
 
-cam = GradCAM(model=model, target_layers=target_layer,
-              reshape_transform=reshape_transform)
+    plot(examples, curves, args.steps)
 
-# collect per-image results for saving
-results = []
-# collect curves for plotting
-r_del_curves = []
-r_ins_curves = []
-g_del_curves = []
-g_ins_curves = []
 
-for row, idx in enumerate(selected):
-    idx_int = int(idx)
-    img_path, true_label = test_dataset.samples[idx_int]
-    tensor     = test_dataset[idx_int][0]
-    rgb        = load_rgb(img_path)
-    pred, conf = predict(tensor)
-    correct    = (pred == true_label)
+def plot(examples, curves, steps):
+    import cv2
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from PIL import Image
 
-    title_color = "green" if correct else "red"
-    status_text = "CORRECT" if correct else "INCORRECT"
-    pred_int = int(pred) if not isinstance(pred, int) else pred
-    row_label = (f"{status_text}\n"
-                 f"True: {CLASS_NAMES[true_label]}\n"
-                 f"Pred: {CLASS_NAMES[pred_int]}\n"
-                 f"Conf: {conf*100:.1f}%")
-
-    # ── Col 0: Original ───────────────────────────────────────────────────────
-    axes[row][0].imshow(rgb)
-    # Add a border to the original image axis to highlight correct/incorrect
-    for spine in axes[row][0].spines.values():
-        spine.set_edgecolor(title_color)
-        spine.set_linewidth(4)
-        spine.set_visible(True)
-    
-    # Reposition row label to the left of the row
-    # Y-coordinate calculation: subplot rows are from top to bottom
-    # transFigure: 0 is bottom, 1 is top.
-    row_y = 0.9 - (row + 0.5) * (0.8 / n_rows)
-    fig.text(0.01, row_y, row_label, 
-             fontsize=11, color=title_color, fontweight="bold",
-             va="center", ha="left", transform=fig.transFigure)
-
-    # ── Col 1: Attention Rollout ──────────────────────────────────────────────
-    rollout_map = get_attention_rollout(model, tensor)
-    rollout_mean = float(rollout_map.mean())
-    rollout_max  = float(rollout_map.max())
-
-    rollout_uint8 = cast(np.ndarray, np.uint8(255 * rollout_map))
-    heatmap_r  = cv2.applyColorMap(rollout_uint8, cv2.COLORMAP_JET)
-    heatmap_r  = cv2.cvtColor(heatmap_r, cv2.COLOR_BGR2RGB) / 255.0
-    overlay_r  = np.clip(0.5 * rgb + 0.5 * heatmap_r, 0, 1)
-    axes[row][1].imshow(overlay_r)
-
-    # ── Col 2: GradCAM ────────────────────────────────────────────────────────
-    input_tensor  = tensor.unsqueeze(0).to(DEVICE)
-    targets = [ClassifierOutputTarget(pred)]
-    grayscale_cam_result = cast(np.ndarray, cam(input_tensor=input_tensor, targets=targets))
-    grayscale_cam_0 = cast(np.ndarray, grayscale_cam_result[0])
-    gradcam_mean  = float(grayscale_cam_0.mean())
-    gradcam_max   = float(grayscale_cam_0.max())
-
-    overlay_g = show_cam_on_image(rgb, grayscale_cam_0, use_rgb=True)
-    axes[row][2].imshow(overlay_g)
-
-    # ── Evaluation Metrics ────────────────────────────────────────────────────
-    print(f"  Evaluating Sample {row+1}/{len(selected)}...")
-    # Attention Rollout Metrics
-    r_metrics = deletion_insertion_aopc(model, tensor, rollout_map, DEVICE, target_class=pred)
-    r_entropy = calculate_entropy(rollout_map)
-    
-    # GradCAM Metrics
-    g_metrics = deletion_insertion_aopc(model, tensor, grayscale_cam_0, DEVICE, target_class=pred)
-    g_entropy = calculate_entropy(grayscale_cam_0)
-
-    # store curves
-    r_del_curves.append(r_metrics["deletion_curve"])
-    r_ins_curves.append(r_metrics["insertion_curve"])
-    g_del_curves.append(g_metrics["deletion_curve"])
-    g_ins_curves.append(g_metrics["insertion_curve"])
-
-    # Remove axes but keep spines for Col 0 if we want the border visible
-    for i, ax in enumerate(axes[row]):
-        if i == 0:
-            ax.set_xticks([])
-            ax.set_yticks([])
-        else:
+    cols = ["attention_rollout", "gradcam", "input_gradient"]
+    fig, axes = plt.subplots(len(examples), 4, figsize=(16, 4 * len(examples)), squeeze=False)
+    for r, (path, row, maps) in enumerate(examples):
+        rgb = np.asarray(Image.open(path).convert("RGB").resize((IMG_SIZE, IMG_SIZE)), dtype=np.float32) / 255
+        axes[r][0].imshow(rgb)
+        axes[r][0].set_title(f"true {row['true_class']} / pred {row['predicted_class']} "
+                             f"({row['confidence']:.2f})", color="green" if row["correct"] else "red", fontsize=9)
+        for c, name in enumerate(cols, 1):
+            heat = cv2.cvtColor(cv2.applyColorMap(np.uint8(255 * maps[name]), cv2.COLORMAP_JET),
+                                cv2.COLOR_BGR2RGB) / 255
+            axes[r][c].imshow(np.clip(0.5 * rgb + 0.5 * heat, 0, 1))
+            axes[r][c].set_title(name.replace("_", " "), fontsize=9)
+        for ax in axes[r]:
             ax.axis("off")
+    plt.tight_layout()
+    plt.savefig("explainability_comparison.png", dpi=120, bbox_inches="tight")
+    plt.close(fig)
 
-    # store result record
-    results.append({
-        "sample_index"        : idx,
-        "image_path"          : img_path,
-        "true_class"          : CLASS_NAMES[true_label],
-        "predicted_class"     : CLASS_NAMES[pred_int],
-        "confidence"          : round(conf, 4),
-        "correct"             : correct,
-        "rollout_map_mean"    : round(rollout_mean, 4),
-        "rollout_map_max"     : round(rollout_max,  4),
-        "gradcam_map_mean"    : round(gradcam_mean, 4),
-        "gradcam_map_max"     : round(gradcam_max,  4),
-        "rollout_entropy"     : round(float(r_entropy), 4),
-        "rollout_deletion"    : round(float(r_metrics["deletion_auc"]), 4),
-        "rollout_insertion"   : round(float(r_metrics["insertion_auc"]), 4),
-        "rollout_aopc"        : round(float(r_metrics["aopc"]), 4),
-        "gradcam_entropy"     : round(float(g_entropy), 4),
-        "gradcam_deletion"    : round(float(g_metrics["deletion_auc"]), 4),
-        "gradcam_insertion"   : round(float(g_metrics["insertion_auc"]), 4),
-        "gradcam_aopc"        : round(float(g_metrics["aopc"]), 4),
-    })
+    x = np.linspace(0, 100, steps + 1)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.5))
+    for name in METHODS:
+        a1.plot(x, np.mean(curves[name]["del"], 0), label=name.replace("_", " "))
+        a2.plot(x, np.mean(curves[name]["ins"], 0), label=name.replace("_", " "))
+    a1.set(title="Deletion (lower is better)", xlabel="% pixels removed", ylabel="P(predicted class)")
+    a2.set(title="Insertion (higher is better)", xlabel="% pixels revealed", ylabel="P(predicted class)")
+    for a in (a1, a2):
+        a.grid(alpha=0.3)
+        a.legend()
+    plt.tight_layout()
+    plt.savefig("explainability_curves.png", dpi=150)
+    plt.close(fig)
+    print("Saved explainability_comparison.png, explainability_curves.png, explainability_results.{json,csv,txt}")
 
-# Adjust subplots to make room for the labels on the left
-plt.subplots_adjust(left=0.2, bottom=0.1, top=0.92)
 
-# ── Legend ────────────────────────────────────────────────────────────────────
-correct_patch = mpatches.Patch(color="green", label="Correct prediction")
-wrong_patch   = mpatches.Patch(color="red",   label="Wrong prediction")
-fig.legend(handles=[correct_patch, wrong_patch],
-           loc="lower center", ncol=2, fontsize=11,
-           bbox_to_anchor=(0.5, 0.02), frameon=True)
-
-fig.suptitle("Explainability Comparison — DeiT-base COVID-19 Classifier\n"
-             "Attention Rollout vs GradCAM",
-             fontsize=15, fontweight="bold", y=0.98)
-
-plt.tight_layout()
-out_path = "explainability_comparison.png"
-plt.savefig(out_path, dpi=150, bbox_inches="tight")
-print(f"\nVisualization saved → {out_path}")
-# plt.show()
-
-# ── Save results to CSV ───────────────────────────────────────────────────────
-csv_path = "explainability_results.csv"
-fieldnames = [
-    "sample_index", "image_path", "true_class", "predicted_class",
-    "confidence", "correct",
-    "rollout_map_mean", "rollout_map_max",
-    "rollout_entropy", "rollout_deletion", "rollout_insertion", "rollout_aopc",
-    "gradcam_map_mean", "gradcam_map_max",
-    "gradcam_entropy", "gradcam_deletion", "gradcam_insertion", "gradcam_aopc",
-]
-with open(csv_path, "w", newline="") as f:
-    writer = csv.DictWriter(f, fieldnames=fieldnames)
-    writer.writeheader()
-    writer.writerows(results)
-print(f"CSV saved        → {csv_path}")
-
-# ── Save results to TXT ───────────────────────────────────────────────────────
-txt_path = "explainability_results.txt"
-with open(txt_path, "w") as f:
-    f.write("=" * 70 + "\n")
-    f.write("    EXPLAINABILITY RESULTS — DeiT-base COVID-19 Classifier\n")
-    f.write("    Attention Rollout  vs  GradCAM\n")
-    f.write("=" * 70 + "\n")
-    f.write(f"  Generated : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-    f.write(f"  Model     : deit_base_patch16_224\n")
-    f.write(f"  Checkpoint: {CKPT_PATH}\n")
-    f.write(f"  Samples   : {len(results)}  ({SAMPLES_PER_CLASS} per class)\n\n")
-
-    correct_count = sum(1 for r in results if r["correct"])
-    f.write(f"  Prediction accuracy on these samples: "
-            f"{correct_count}/{len(results)} ({100*correct_count/len(results):.1f}%)\n\n")
-
-    for i, r in enumerate(results, 1):
-        status = "✓ CORRECT" if r["correct"] else "✗ WRONG"
-        f.write(f"  {'─'*64}\n")
-        f.write(f"  Sample {i:02d}  [{status}]\n")
-        f.write(f"    Image            : {os.path.basename(r['image_path'])}\n")
-        f.write(f"    True class       : {r['true_class']}\n")
-        f.write(f"    Predicted class  : {r['predicted_class']}\n")
-        f.write(f"    Confidence       : {r['confidence']*100:.2f}%\n\n")
-        f.write(f"    Attention Rollout heatmap stats:\n")
-        f.write(f"      Mean activation : {r['rollout_map_mean']:.4f}\n")
-        f.write(f"      Max  activation : {r['rollout_map_max']:.4f}\n\n")
-        f.write(f"    GradCAM heatmap stats:\n")
-        f.write(f"      Mean activation : {r['gradcam_map_mean']:.4f}\n")
-        f.write(f"      Max  activation : {r['gradcam_map_max']:.4f}\n\n")
-
-    f.write(f"  {'─'*64}\n\n")
-    f.write("  Method Comparison Summary\n")
-    f.write(f"  {'─'*64}\n")
-    f.write(f"  {'Method':<22} {'Avg Mean':>10} {'Avg Max':>10} {'Entropy':>10} {'Del AUC':>10} {'Ins AUC':>10} {'AOPC':>10}\n")
-    f.write(f"  {'─'*85}\n")
-    avg_r_mean = sum(r["rollout_map_mean"] for r in results) / len(results)
-    avg_r_max  = sum(r["rollout_map_max"]  for r in results) / len(results)
-    avg_r_ent  = sum(r["rollout_entropy"]  for r in results) / len(results)
-    avg_r_del  = sum(r["rollout_deletion"] for r in results) / len(results)
-    avg_r_ins  = sum(r["rollout_insertion"] for r in results) / len(results)
-    avg_r_aopc = sum(r["rollout_aopc"]      for r in results) / len(results)
-    
-    avg_g_mean = sum(r["gradcam_map_mean"] for r in results) / len(results)
-    avg_g_max  = sum(r["gradcam_map_max"]  for r in results) / len(results)
-    avg_g_ent  = sum(r["gradcam_entropy"]  for r in results) / len(results)
-    avg_g_del  = sum(r["gradcam_deletion"] for r in results) / len(results)
-    avg_g_ins  = sum(r["gradcam_insertion"] for r in results) / len(results)
-    avg_g_aopc = sum(r["gradcam_aopc"]      for r in results) / len(results)
-    
-    f.write(f"  {'Attention Rollout':<22} {avg_r_mean:>10.4f} {avg_r_max:>10.4f} {avg_r_ent:>10.4f} {avg_r_del:>10.4f} {avg_r_ins:>10.4f} {avg_r_aopc:>10.4f}\n")
-    f.write(f"  {'GradCAM':<22} {avg_g_mean:>10.4f} {avg_g_max:>10.4f} {avg_g_ent:>10.4f} {avg_g_del:>10.4f} {avg_g_ins:>10.4f} {avg_g_aopc:>10.4f}\n")
-    f.write("=" * 85 + "\n")
-print(f"TXT saved        → {txt_path}")
-
-# ── Save results to JSON ──────────────────────────────────────────────────────
-json_path = "explainability_results.json"
-json_out = {
-    "model"      : "deit_base_patch16_224",
-    "checkpoint" : CKPT_PATH,
-    "generated"  : datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    "samples_per_class": SAMPLES_PER_CLASS,
-    "total_samples"    : len(results),
-    "correct_predictions": correct_count,
-    "method_summary": {
-        "attention_rollout": {
-            "avg_mean_activation": round(avg_r_mean, 4),
-            "avg_max_activation" : round(avg_r_max,  4),
-            "avg_entropy"        : round(avg_r_ent,  4),
-            "avg_deletion_auc"   : round(avg_r_del,  4),
-            "avg_insertion_auc"  : round(avg_r_ins,  4),
-            "avg_aopc"           : round(avg_r_aopc, 4),
-        },
-        "gradcam": {
-            "avg_mean_activation": round(avg_g_mean, 4),
-            "avg_max_activation" : round(avg_g_max,  4),
-            "avg_entropy"        : round(avg_g_ent,  4),
-            "avg_deletion_auc"   : round(avg_g_del,  4),
-            "avg_insertion_auc"  : round(avg_g_ins,  4),
-            "avg_aopc"           : round(avg_g_aopc, 4),
-        },
-    },
-    "per_image_results": results,
-}
-with open(json_path, "w") as f:
-    json.dump(json_out, f, indent=2)
-print(f"JSON saved       → {json_path}")
-
-# ── Plot Perturbation Curves ──────────────────────────────────────────────────
-plt.figure(figsize=(10, 5))
-steps_x = np.linspace(0, 100, len(r_del_curves[0]))
-
-# Average curves
-r_del_avg = np.mean(r_del_curves, axis=0)
-r_ins_avg = np.mean(r_ins_curves, axis=0)
-g_del_avg = np.mean(g_del_curves, axis=0)
-g_ins_avg = np.mean(g_ins_curves, axis=0)
-
-plt.subplot(1, 2, 1)
-plt.plot(steps_x, r_del_avg, label="Rollout Deletion", color="blue", linestyle="--")
-plt.plot(steps_x, g_del_avg, label="GradCAM Deletion", color="red", linestyle="--")
-plt.title("Deletion Curve (Lower AUC is Better)")
-plt.xlabel("% Pixels Removed"); plt.ylabel("Confidence")
-plt.legend(); plt.grid(True, alpha=0.3)
-
-plt.subplot(1, 2, 2)
-plt.plot(steps_x, r_ins_avg, label="Rollout Insertion", color="blue")
-plt.plot(steps_x, g_ins_avg, label="GradCAM Insertion", color="red")
-plt.title("Insertion Curve (Higher AUC is Better)")
-plt.xlabel("% Pixels Added"); plt.ylabel("Confidence")
-plt.legend(); plt.grid(True, alpha=0.3)
-
-plt.tight_layout()
-curve_path = "explainability_curves.png"
-plt.savefig(curve_path, dpi=150)
-print(f"Curves plot saved → {curve_path}")
-
-print("\nAll outputs:")
-print(f"  {out_path:<40} — side-by-side visualisation")
-print(f"  {curve_path:<40} — insertion/deletion curves")
-print(f"  {csv_path:<40} — per-image results (spreadsheet)")
-print(f"  {txt_path:<40} — human-readable report")
-print(f"  {json_path:<40} — structured data")
+if __name__ == "__main__":
+    main()

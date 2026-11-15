@@ -18,6 +18,8 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import numpy as np
 
+from cm_metrics import derived_metrics
+
 # ── Config (must match train.py) ──────────────────────────────────────────────
 DATA_ROOT   = "COVID_19_dataset"
 CKPT_PATH   = "deit_best.pth"
@@ -84,6 +86,8 @@ macro_p, macro_r, macro_f1, _ = precision_recall_fscore_support(
 weighted_p, weighted_r, weighted_f1, _ = precision_recall_fscore_support(
     all_labels, all_preds, average="weighted"
 )
+cm = confusion_matrix(all_labels, all_preds, labels=[0, 1, 2])
+derived = derived_metrics(cm, CLASS_NAMES)
 
 # ── Console report ────────────────────────────────────────────────────────────
 print("\n" + "=" * 60)
@@ -137,6 +141,13 @@ with open(txt_path, "w") as f:
     f.write("  " + "-" * 54 + "\n")
     f.write(f"  {'Macro avg':<20} {macro_p:>10.4f} {macro_r:>10.4f} {macro_f1:>10.4f} {len(all_labels):>10}\n")
     f.write(f"  {'Weighted avg':<20} {weighted_p:>10.4f} {weighted_r:>10.4f} {weighted_f1:>10.4f} {len(all_labels):>10}\n")
+    f.write(f"  95% CI (Wilson)  : {derived['accuracy_95ci_wilson'][0]:.4f} - {derived['accuracy_95ci_wilson'][1]:.4f}\n")
+    f.write(f"  Cohen's kappa    : {derived['cohen_kappa']:.4f}\n")
+    f.write(f"  MCC              : {derived['mcc']:.4f}\n")
+    f.write(f"  {'Class':<20} {'Sensitivity':>12} {'Specificity':>12}\n")
+    for cls in CLASS_NAMES:
+        pc = derived["per_class"][cls]
+        f.write(f"  {cls:<20} {pc['sensitivity']:>12.4f} {pc['specificity']:>12.4f}\n")
     f.write("=" * 60 + "\n\n")
     f.write("Full Classification Report:\n\n")
     f.write(cast(str, classification_report(all_labels, all_preds, target_names=CLASS_NAMES, digits=4, output_dict=False)))
@@ -169,13 +180,17 @@ metrics_dict = {
         "recall":    round(float(weighted_r), 4),
         "f1_score":  round(float(weighted_f1), 4),
     },
+    "accuracy_95ci_wilson": [round(v, 4) for v in derived["accuracy_95ci_wilson"]],
+    "cohen_kappa": round(derived["cohen_kappa"], 4),
+    "mcc": round(derived["mcc"], 4),
+    "specificity": {cls: round(derived["per_class"][cls]["specificity"], 4) for cls in CLASS_NAMES},
+    "confusion_matrix": derived["confusion_matrix"],
 }
 with open(json_path, "w") as f:
     json.dump(metrics_dict, f, indent=2)
 print(f"Metrics saved to {json_path}")
 
 # ── Confusion Matrix ──────────────────────────────────────────────────────────
-cm = confusion_matrix(all_labels, all_preds)
 plt.figure(figsize=(7, 6))
 sns.heatmap(
     cm, annot=True, fmt="d", cmap="Blues",

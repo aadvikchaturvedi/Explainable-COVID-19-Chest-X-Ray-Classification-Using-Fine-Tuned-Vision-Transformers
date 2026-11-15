@@ -63,3 +63,4 @@ transformers==5.9.0
 ttach==0.0.3
 typer==0.25.1
 typing_extensions==4.15.0
+pytest

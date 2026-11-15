@@ -1,7 +1,0 @@
-sample_index,image_path,true_class,predicted_class,confidence,correct,rollout_map_mean,rollout_map_max,rollout_entropy,rollout_deletion,rollout_insertion,rollout_aopc,gradcam_map_mean,gradcam_map_max,gradcam_entropy,gradcam_deletion,gradcam_insertion,gradcam_aopc
-186,COVID_19_dataset/test/Normal/Normal-4020.png,Normal,COVID,0.4866,False,0.0285,1.0,10.1403,0.4866,0.3678,0.0,0.1528,1.0,10.2575,0.4866,0.4648,0.0
-331,COVID_19_dataset/test/Viral Pneumonia/Viral Pneumonia-173.png,Viral Pneumonia,Normal,0.4008,False,0.0218,1.0,10.1225,0.4008,0.2807,0.0,0.3065,1.0,10.5521,0.4008,0.3901,0.0
-71,COVID_19_dataset/test/COVID/COVID-2678.png,COVID,Normal,0.4165,False,0.0311,1.0,10.2718,0.4165,0.2883,0.0,0.1466,1.0,10.2796,0.4165,0.3303,0.0
-194,COVID_19_dataset/test/Normal/Normal-4329.png,Normal,Normal,0.4535,True,0.0411,1.0,10.3642,0.4535,0.2919,0.0,0.1354,1.0,10.1747,0.4535,0.3055,0.0
-36,COVID_19_dataset/test/COVID/COVID-1870.png,COVID,COVID,0.4713,True,0.0479,1.0,10.28,0.4713,0.4366,0.0,0.127,1.0,9.9392,0.4713,0.4997,0.0
-112,COVID_19_dataset/test/COVID/COVID-393.png,COVID,COVID,0.5346,True,0.0259,1.0,10.0601,0.5346,0.4548,0.0,0.1218,1.0,10.0235,0.5346,0.5401,0.0

@@ -1,0 +1,58 @@
+{
+  "n": 435,
+  "accuracy": 0.9678,
+  "accuracy_95ci_wilson": [
+    0.9467,
+    0.9807
+  ],
+  "balanced_accuracy": 0.9678,
+  "cohen_kappa": 0.9517,
+  "mcc": 0.9522,
+  "per_class": {
+    "COVID": {
+      "tp": 144,
+      "fn": 1,
+      "fp": 8,
+      "tn": 282,
+      "sensitivity": 0.9931,
+      "specificity": 0.9724,
+      "precision": 0.9474
+    },
+    "Normal": {
+      "tp": 134,
+      "fn": 11,
+      "fp": 3,
+      "tn": 287,
+      "sensitivity": 0.9241,
+      "specificity": 0.9897,
+      "precision": 0.9781
+    },
+    "Viral Pneumonia": {
+      "tp": 143,
+      "fn": 2,
+      "fp": 3,
+      "tn": 287,
+      "sensitivity": 0.9862,
+      "specificity": 0.9897,
+      "precision": 0.9795
+    }
+  },
+  "confusion_matrix": [
+    [
+      144,
+      1,
+      0
+    ],
+    [
+      8,
+      134,
+      3
+    ],
+    [
+      0,
+      2,
+      143
+    ]
+  ],
+  "source": "confusion_matrix_eval.png (committed run), transcribed into cm_metrics.py"
+}
